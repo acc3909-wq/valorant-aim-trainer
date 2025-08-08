@@ -1,0 +1,531 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+
+// Simple web-based aim trainer inspired by Valorant target sizes
+// Single-file React component. Tailwind CSS for styling.
+// Modes: Static (fixed), Pop (spawn/despawn), Track (moving)
+// Click targets to score. Misses reduce accuracy. Adjustable settings.
+
+function useRaf(callback, running) {
+  const cbRef = useRef(callback);
+  cbRef.current = callback;
+  useEffect(() => {
+    if (!running) return;
+    let rafId;
+    const loop = (t) => {
+      cbRef.current(t);
+      rafId = requestAnimationFrame(loop);
+    };
+    rafId = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(rafId);
+  }, [running]);
+}
+
+function clamp(n, min, max) {
+  return Math.max(min, Math.min(max, n));
+}
+
+function rand(min, max) {
+  return Math.random() * (max - min) + min;
+}
+
+function uid() {
+  return Math.random().toString(36).slice(2);
+}
+
+const defaultSettings = {
+  mode: "Pop", // "Static" | "Pop" | "Track"
+  sessionSeconds: 60,
+  targetSize: 36, // px (roughly ~headshot size at mid-range on 1080p)
+  maxTargets: 4,
+  spawnRate: 0.8, // per second (Pop mode)
+  moveSpeed: 240, // px/sec (Track mode)
+  showHitbox: false,
+  crosshairSize: 18,
+  crosshairThickness: 2,
+  background: "#0b0f1a",
+  sound: true,
+};
+
+export default function AimTrainer() {
+  const [settings, setSettings] = useState(defaultSettings);
+  const [running, setRunning] = useState(false);
+  const [locked, setLocked] = useState(false);
+  const [timeLeft, setTimeLeft] = useState(defaultSettings.sessionSeconds);
+  const [stats, setStats] = useState({ hits: 0, shots: 0, misses: 0, streak: 0, bestStreak: 0 });
+  const [targets, setTargets] = useState([]);
+  const areaRef = useRef(null);
+  const crossRef = useRef({ x: 0, y: 0 });
+  const [mouse, setMouse] = useState({ x: 0, y: 0 });
+
+  const accuracy = useMemo(() => (stats.shots ? Math.round((stats.hits / stats.shots) * 100) : 100), [stats]);
+  const tps = useRef(0);
+  const lastT = useRef(0);
+  const popCooldown = useRef(0);
+
+  // Pointer lock management (optional)
+  useEffect(() => {
+    const el = areaRef.current;
+    if (!el) return;
+    const onPointerLockChange = () => setLocked(!!document.pointerLockElement);
+    document.addEventListener("pointerlockchange", onPointerLockChange);
+    return () => document.removeEventListener("pointerlockchange", onPointerLockChange);
+  }, []);
+
+  function startGame() {
+    setStats({ hits: 0, shots: 0, misses: 0, streak: 0, bestStreak: 0 });
+    setTargets([]);
+    setTimeLeft(settings.sessionSeconds);
+    setRunning(true);
+    lastT.current = 0;
+    popCooldown.current = 0;
+  }
+
+  function stopGame() {
+    setRunning(false);
+  }
+
+  function toggleLock() {
+    const el = areaRef.current;
+    if (!el) return;
+    if (document.pointerLockElement) {
+      document.exitPointerLock();
+    } else {
+      el.requestPointerLock?.();
+    }
+  }
+
+  // Mouse tracking for crosshair
+  function onMouseMove(e) {
+    const rect = areaRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    setMouse({ x: clamp(e.clientX - rect.left, 0, rect.width), y: clamp(e.clientY - rect.top, 0, rect.height) });
+  }
+
+  // Shot handling
+  function onShot() {
+    if (!running) return;
+    setStats((s) => ({ ...s, shots: s.shots + 1 }));
+    setTargets((prev) => {
+      const rect = areaRef.current?.getBoundingClientRect();
+      if (!rect) return prev;
+      const mx = mouse.x;
+      const my = mouse.y;
+      let hitIndex = -1;
+      for (let i = prev.length - 1; i >= 0; i--) {
+        const t = prev[i];
+        const r = settings.targetSize / 2;
+        if (mx >= t.x - r && mx <= t.x + r && my >= t.y - r && my <= t.y + r) {
+          hitIndex = i;
+          break;
+        }
+      }
+      if (hitIndex >= 0) {
+        const newArr = [...prev];
+        const [hit] = newArr.splice(hitIndex, 1);
+        setStats((s) => ({
+          hits: s.hits + 1,
+          shots: s.shots + 0, // already incremented
+          misses: s.misses,
+          streak: s.streak + 1,
+          bestStreak: Math.max(s.bestStreak, s.streak + 1),
+        }));
+        if (settings.sound) playClick(true);
+        return newArr;
+      } else {
+        setStats((s) => ({ ...s, misses: s.misses + 1, streak: 0 }));
+        if (settings.sound) playClick(false);
+        return prev;
+      }
+    });
+  }
+
+  function spawnTarget(areaW, areaH) {
+    const size = settings.targetSize;
+    const margin = size * 1.2;
+    const x = rand(margin, areaW - margin);
+    const y = rand(margin, areaH - margin);
+    const id = uid();
+    const base = { id, x, y, life: settings.mode === "Pop" ? rand(0.7, 1.8) : Infinity };
+    if (settings.mode === "Track") {
+      const speed = settings.moveSpeed;
+      const a = Math.random() * Math.PI * 2;
+      return { ...base, vx: Math.cos(a) * speed, vy: Math.sin(a) * speed };
+    }
+    return base;
+  }
+
+  // Game loop
+  useRaf((t) => {
+    if (!running) return;
+    if (!lastT.current) lastT.current = t;
+    const dt = (t - lastT.current) / 1000; // seconds
+    lastT.current = t;
+
+    const rect = areaRef.current?.getBoundingClientRect();
+    if (!rect) return;
+
+    // Timer
+    setTimeLeft((sec) => {
+      const next = Math.max(0, sec - dt);
+      if (next <= 0) setRunning(false);
+      return next;
+    });
+
+    // Spawn/despawn logic
+    setTargets((prev) => {
+      let arr = prev.map((tg) => ({ ...tg }));
+
+      if (settings.mode === "Track") {
+        // Move and bounce
+        for (const tg of arr) {
+          tg.x += tg.vx * dt;
+          tg.y += tg.vy * dt;
+          const r = settings.targetSize / 2;
+          if (tg.x < r || tg.x > rect.width - r) tg.vx *= -1;
+          if (tg.y < r || tg.y > rect.height - r) tg.vy *= -1;
+          tg.x = clamp(tg.x, r, rect.width - r);
+          tg.y = clamp(tg.y, r, rect.height - r);
+        }
+      }
+
+      if (settings.mode === "Pop") {
+        // Despawn by life
+        for (const tg of arr) tg.life -= dt;
+        arr = arr.filter((tg) => tg.life > 0);
+
+        // Spawn by rate
+        popCooldown.current -= dt;
+        if (popCooldown.current <= 0 && arr.length < settings.maxTargets) {
+          arr.push(spawnTarget(rect.width, rect.height));
+          popCooldown.current = 1 / settings.spawnRate;
+        }
+      } else if (settings.mode === "Static") {
+        // Ensure a stable number of targets exists
+        if (arr.length < settings.maxTargets) {
+          const need = settings.maxTargets - arr.length;
+          for (let i = 0; i < need; i++) arr.push(spawnTarget(rect.width, rect.height));
+        }
+      } else if (settings.mode === "Track") {
+        // Ensure at least 1 moving target, up to maxTargets
+        if (arr.length < settings.maxTargets) {
+          const need = settings.maxTargets - arr.length;
+          for (let i = 0; i < need; i++) arr.push(spawnTarget(rect.width, rect.height));
+        }
+      }
+
+      return arr;
+    });
+  }, running);
+
+  // Simple click sounds using WebAudio API
+  const audioCtxRef = useRef(null);
+  function playClick(hit) {
+    try {
+      if (!audioCtxRef.current) audioCtxRef.current = new (window.AudioContext || window.webkitAudioContext)();
+      const ctx = audioCtxRef.current;
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      o.connect(g).connect(ctx.destination);
+      o.type = "square";
+      o.frequency.value = hit ? 880 : 220;
+      g.gain.value = 0.04;
+      o.start();
+      setTimeout(() => o.stop(), 60);
+    } catch {}
+  }
+
+  // Reset if settings.sessionSeconds changes while idle
+  useEffect(() => {
+    if (!running) setTimeLeft(settings.sessionSeconds);
+  }, [settings.sessionSeconds, running]);
+
+  const handleAreaClick = (e) => {
+    onShot();
+  };
+
+  const crosshair = (
+    <div
+      className="pointer-events-none absolute"
+      style={{ left: mouse.x, top: mouse.y, transform: "translate(-50%, -50%)" }}
+    >
+      <Crosshair size={settings.crosshairSize} thickness={settings.crosshairThickness} />
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen w-full text-white" style={{ background: settings.background }}>
+      <div className="mx-auto max-w-6xl p-4">
+        <header className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+          <div>
+            <h1 className="text-2xl font-bold">Valorant Aim Trainer (Web)</h1>
+            <p className="opacity-80 text-sm">Static / Pop / Track · adjustable target size, speed, and session time</p>
+          </div>
+          <div className="flex gap-2">
+            {!running ? (
+              <button className="px-4 py-2 rounded-2xl bg-emerald-600 hover:bg-emerald-500 shadow" onClick={startGame}>
+                Start (Space)
+              </button>
+            ) : (
+              <button className="px-4 py-2 rounded-2xl bg-rose-600 hover:bg-rose-500 shadow" onClick={stopGame}>
+                Stop
+              </button>
+            )}
+            <button className="px-4 py-2 rounded-2xl bg-slate-700 hover:bg-slate-600 shadow" onClick={toggleLock}>
+              {locked ? "Unlock Cursor" : "Lock Cursor"}
+            </button>
+          </div>
+        </header>
+
+        <div className="mt-4 grid grid-cols-1 lg:grid-cols-4 gap-4">
+          {/* Settings */}
+          <aside className="lg:col-span-1 space-y-3 bg-white/5 border border-white/10 rounded-2xl p-3">
+            <h2 className="font-semibold">Settings</h2>
+
+            <LabeledSelect
+              label="Mode"
+              value={settings.mode}
+              onChange={(v) => setSettings((s) => ({ ...s, mode: v }))}
+              options={["Static", "Pop", "Track"]}
+            />
+
+            <LabeledNumber
+              label={`Session: ${settings.sessionSeconds}s`}
+              value={settings.sessionSeconds}
+              min={10}
+              max={600}
+              step={5}
+              onChange={(v) => setSettings((s) => ({ ...s, sessionSeconds: v }))}
+            />
+
+            <LabeledNumber
+              label={`Target Size: ${settings.targetSize}px`}
+              value={settings.targetSize}
+              min={12}
+              max={72}
+              step={2}
+              onChange={(v) => setSettings((s) => ({ ...s, targetSize: v }))}
+            />
+
+            <LabeledNumber
+              label={`Max Targets: ${settings.maxTargets}`}
+              value={settings.maxTargets}
+              min={1}
+              max={12}
+              step={1}
+              onChange={(v) => setSettings((s) => ({ ...s, maxTargets: v }))}
+            />
+
+            {settings.mode === "Pop" && (
+              <LabeledNumber
+                label={`Spawn Rate: ${settings.spawnRate.toFixed(2)}/s`}
+                value={settings.spawnRate}
+                min={0.2}
+                max={5}
+                step={0.1}
+                onChange={(v) => setSettings((s) => ({ ...s, spawnRate: v }))}
+              />
+            )}
+
+            {settings.mode === "Track" && (
+              <LabeledNumber
+                label={`Move Speed: ${settings.moveSpeed}px/s`}
+                value={settings.moveSpeed}
+                min={60}
+                max={800}
+                step={10}
+                onChange={(v) => setSettings((s) => ({ ...s, moveSpeed: v }))}
+              />
+            )}
+
+            <LabeledNumber
+              label={`Crosshair: ${settings.crosshairSize}px`}
+              value={settings.crosshairSize}
+              min={8}
+              max={48}
+              step={1}
+              onChange={(v) => setSettings((s) => ({ ...s, crosshairSize: v }))}
+            />
+
+            <ColorInput
+              label="Background"
+              value={settings.background}
+              onChange={(v) => setSettings((s) => ({ ...s, background: v }))}
+            />
+
+            <Toggle
+              label="Show Hitbox"
+              checked={settings.showHitbox}
+              onChange={(v) => setSettings((s) => ({ ...s, showHitbox: v }))}
+            />
+
+            <Toggle
+              label="Sound"
+              checked={settings.sound}
+              onChange={(v) => setSettings((s) => ({ ...s, sound: v }))}
+            />
+          </aside>
+
+          {/* Game Area */}
+          <main className="lg:col-span-3">
+            <div className="mb-2 flex items-center gap-4 text-sm opacity-90">
+              <div>Time: <span className="font-semibold">{Math.ceil(timeLeft)}</span>s</div>
+              <div>Hits: <span className="font-semibold">{stats.hits}</span></div>
+              <div>Shots: <span className="font-semibold">{stats.shots}</span></div>
+              <div>Acc: <span className="font-semibold">{accuracy}%</span></div>
+              <div>Streak: <span className="font-semibold">{stats.streak}</span> (Best {stats.bestStreak})</div>
+            </div>
+
+            <div
+              ref={areaRef}
+              onMouseMove={onMouseMove}
+              onMouseDown={handleAreaClick}
+              className="relative h-[540px] rounded-2xl border border-white/10 bg-black/30 overflow-hidden select-none cursor-none"
+            >
+              {/* Targets */}
+              {targets.map((tg) => (
+                <Target key={tg.id} x={tg.x} y={tg.y} size={settings.targetSize} showHitbox={settings.showHitbox} />
+              ))}
+
+              {/* Crosshair */}
+              {crosshair}
+
+              {/* Overlay */}
+              {!running && (
+                <div className="absolute inset-0 grid place-items-center bg-black/30 backdrop-blur-sm">
+                  <div className="text-center">
+                    <div className="text-xl font-semibold mb-2">{timeLeft <= 0 ? "Session Complete" : "Paused"}</div>
+                    <div className="opacity-90 mb-4">
+                      Hits {stats.hits} · Shots {stats.shots} · Acc {accuracy}% · Best Streak {stats.bestStreak}
+                    </div>
+                    <button className="px-4 py-2 rounded-2xl bg-emerald-600 hover:bg-emerald-500 shadow" onClick={startGame}>
+                      {timeLeft <= 0 ? "Play Again" : "Resume / Start"}
+                    </button>
+                    <div className="mt-3 text-xs opacity-80">Tip: Press <kbd className="px-1 py-0.5 bg-white/10 rounded">Space</kbd> to start/stop, <kbd className="px-1 py-0.5 bg-white/10 rounded">L</kbd> to lock cursor.</div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </main>
+        </div>
+      </div>
+
+      {/* Hotkeys */}
+      <Hotkeys onSpace={() => (running ? stopGame() : startGame())} onL={toggleLock} />
+    </div>
+  );
+}
+
+function Target({ x, y, size, showHitbox }) {
+  const r = size / 2;
+  return (
+    <div
+      className="absolute grid place-items-center"
+      style={{ left: x, top: y, width: size, height: size, transform: "translate(-50%, -50%)" }}
+    >
+      {/* outer ring */}
+      <div className="rounded-full border-2 border-white/70 w-full h-full" />
+      {/* inner */}
+      <div className="absolute rounded-full w-2/3 h-2/3 bg-white/90" />
+      {/* core */}
+      <div className="absolute rounded-full w-1/3 h-1/3 bg-rose-500" />
+      {showHitbox && (
+        <div className="absolute inset-0 rounded-full border border-emerald-400/50" />
+      )}
+    </div>
+  );
+}
+
+function Crosshair({ size = 16, thickness = 2 }) {
+  const half = size / 2;
+  const arm = Math.max(2, Math.floor(size / 3));
+  const gap = Math.max(2, Math.floor(size / 6));
+  const t = thickness;
+  return (
+    <div className="relative" style={{ width: size, height: size }}>
+      {/* vertical */}
+      <div className="absolute left-1/2" style={{ width: t, height: arm, top: 0, transform: "translateX(-50%)" }} />
+      <div className="absolute left-1/2" style={{ width: t, height: arm, bottom: 0, transform: "translateX(-50%)" }} />
+      {/* horizontal */}
+      <div className="absolute top-1/2" style={{ height: t, width: arm, left: 0, transform: "translateY(-50%)" }} />
+      <div className="absolute top-1/2" style={{ height: t, width: arm, right: 0, transform: "translateY(-50%)" }} />
+      {/* gap squares to simulate Valorant-like */}
+      <div className="absolute" style={{ width: gap, height: gap, left: "50%", top: 0, transform: "translate(-50%, -50%)" }} />
+      <div className="absolute" style={{ width: gap, height: gap, left: "50%", bottom: 0, transform: "translate(-50%, 50%)" }} />
+      <div className="absolute" style={{ width: gap, height: gap, top: "50%", left: 0, transform: "translate(-50%, -50%)" }} />
+      <div className="absolute" style={{ width: gap, height: gap, top: "50%", right: 0, transform: "translate(50%, -50%)" }} />
+    </div>
+  );
+}
+
+function LabeledSelect({ label, value, onChange, options }) {
+  return (
+    <label className="block text-sm">
+      <div className="mb-1 opacity-80">{label}</div>
+      <select
+        className="w-full rounded-xl bg-white/5 border border-white/10 px-3 py-2 outline-none focus:ring-2 focus:ring-emerald-500"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      >
+        {options.map((o) => (
+          <option key={o} value={o}>{o}</option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
+function LabeledNumber({ label, value, onChange, min, max, step = 1 }) {
+  return (
+    <label className="block text-sm">
+      <div className="mb-1 opacity-80 flex justify-between"><span>{label}</span><span className="opacity-70">{min}–{max}</span></div>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
+        className="w-full"
+      />
+    </label>
+  );
+}
+
+function Toggle({ label, checked, onChange }) {
+  return (
+    <label className="flex items-center justify-between text-sm select-none">
+      <span className="opacity-80">{label}</span>
+      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+    </label>
+  );
+}
+
+function ColorInput({ label, value, onChange }) {
+  return (
+    <label className="block text-sm">
+      <div className="mb-1 opacity-80">{label}</div>
+      <input
+        type="color"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        className="w-full h-10 rounded-xl border border-white/10 bg-white/5"
+      />
+    </label>
+  );
+}
+
+function Hotkeys({ onSpace, onL }) {
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.code === "Space") {
+        e.preventDefault();
+        onSpace?.();
+      } else if (e.key.toLowerCase() === "l") {
+        onL?.();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onSpace, onL]);
+  return null;
+}
